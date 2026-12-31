@@ -7,9 +7,16 @@
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_devinfo.hpp>
+#include <Headers/kern_file.hpp>
 #include <Headers/kern_iokit.hpp>
 #include <Headers/kern_cpu.hpp>
+#include <sys/vnode.h>
+#include <sys/ioccom.h>
 #include "kern_weg.hpp"
+
+#ifndef FSIOC_EVAL_ROOTAUTH
+#define FSIOC_EVAL_ROOTAUTH _IO('h', 50)
+#endif
 
 #include <IOKit/graphics/IOFramebuffer.h>
 
@@ -296,6 +303,31 @@ void WEG::processKernel(KernelPatcher &patcher) {
 				processManagementEngineProperties(devInfo->managementEngine);
 		}
 
+		if (getKernelVersion() >= KernelVersion::Ventura && !BaseDeviceInfo::get().cpuHasAvx2) {
+			for (size_t i = 0; i < extNum; i++) {
+				auto &v = devInfo->videoExternal[i];
+				if (v.vendor != WIOKit::VendorID::ATIAMD)
+					continue;
+				uint32_t dev = 0;
+				if (!WIOKit::getOSDataValue(v.video, "device-id", dev)) {
+					if (auto obj = OSDynamicCast(IOService, v.video))
+						dev = WIOKit::readPCIConfigValue(obj, WIOKit::kIOPCIConfigDeviceID);
+				}
+				if (dev >= 0x7310 && dev <= 0x73FF) {
+					checkUnpatchedNavi = true;
+					naviDevice = v.video;
+					if (naviDevice)
+						naviDevice->retain();
+					rootvnodePtr = reinterpret_cast<vnode_t *>(patcher.solveSymbol(KernelPatcher::KernelID, "_rootvnode"));
+					if (!rootvnodePtr)
+						patcher.clearError();
+					SYSLOG("weg", "non-AVX2 Navi GPU (0x%04X) on Darwin %u; will verify root seal and Navi patch before kext hooks",
+						   dev, getKernelVersion());
+					break;
+				}
+			}
+		}
+
 		igfx.processKernel(patcher, devInfo);
 		ngfx.processKernel(patcher, devInfo);
 		rad.processKernel(patcher, devInfo);
@@ -342,7 +374,85 @@ size_t WEG::wrapFunctionReturnZero() {
 	return 0;
 }
 
+static bool plistKeyHasPrefix(const char *plist, const char *key, const char *prefix) {
+	const char *k = strstr(plist, key);
+	if (!k)
+		return false;
+	const char *s = strstr(k + strlen(key), "<string>");
+	if (!s)
+		return false;
+	s += strlen("<string>");
+	return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+bool WEG::shouldSkipUnpatchedNavi() {
+	if (!checkUnpatchedNavi)
+		return false;
+	if (naviPatchStateChecked)
+		return skipUnpatchedNavi;
+
+	if (rootvnodePtr && *rootvnodePtr == nullptr)
+		return true;
+
+	vnode_t rootvp = NULLVP;
+	vfs_context_t ctxt = vfs_context_create(nullptr);
+	if (!ctxt)
+		return true;
+
+	errno_t lookupErr = vnode_lookup("/", 0, &rootvp, ctxt);
+	if (lookupErr != 0 || rootvp == NULLVP) {
+		vfs_context_rele(ctxt);
+		return true;
+	}
+
+	errno_t authErr = VNOP_IOCTL(rootvp, FSIOC_EVAL_ROOTAUTH, nullptr, 0, ctxt);
+	vnode_put(rootvp);
+	vfs_context_rele(ctxt);
+
+	if (authErr == 0) {
+		naviPatchStateChecked = true;
+		skipUnpatchedNavi = true;
+		if (naviDevice && !naviDevice->getProperty("CFG_USE_AGDC")) {
+			uint32_t zero = 0;
+			naviDevice->setProperty("CFG_USE_AGDC", &zero, sizeof(zero));
+		}
+		SYSLOG("weg", "root volume is sealed (FSIOC_EVAL_ROOTAUTH=0) on non-AVX2 Navi system; using unpatched Navi framebuffer mode (AGDP + ATY,Rom# + CFG_USE_AGDC=0 + PPLIB powerUp skip)");
+		return true;
+	}
+
+	static constexpr const char *mtlPlistPath = "/System/Library/Extensions/AMDRadeonX6000MTLDriver.bundle/Contents/Info.plist";
+	size_t plistSize = 0;
+	uint8_t *plistBuf = FileIO::readFileToBuffer(mtlPlistPath, plistSize);
+	bool hasNaviPatch = false;
+	if (plistBuf) {
+		const char *plist = reinterpret_cast<const char *>(plistBuf);
+		hasNaviPatch = plistKeyHasPrefix(plist, "<key>DTPlatformVersion</key>", "12.") ||
+					   plistKeyHasPrefix(plist, "<key>CFBundleShortVersionString</key>", "4.8.");
+		Buffer::deleter(plistBuf);
+	}
+
+	naviPatchStateChecked = true;
+	skipUnpatchedNavi = !hasNaviPatch;
+	if (skipUnpatchedNavi && naviDevice && !naviDevice->getProperty("CFG_USE_AGDC")) {
+		uint32_t zero = 0;
+		naviDevice->setProperty("CFG_USE_AGDC", &zero, sizeof(zero));
+	}
+	SYSLOG("weg", "root volume unsealed (FSIOC_EVAL_ROOTAUTH=%d), Navi Metal driver patched=%d; %s",
+		   authErr, hasNaviPatch, skipUnpatchedNavi ? "using unpatched Navi framebuffer mode (AGDP + ATY,Rom# + CFG_USE_AGDC=0 + PPLIB powerUp skip)" : "keeping full WhateverGreen hooks");
+	return skipUnpatchedNavi;
+}
+
 void WEG::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	if (kextAGDPolicy.loadIndex == index) {
+		processGraphicsPolicyMods(patcher, address, size);
+		return;
+	}
+
+	if (shouldSkipUnpatchedNavi()) {
+		rad.processUnpatchedNaviKext(patcher, index, address, size);
+		return;
+	}
+
 	if (kextIOGraphics.loadIndex == index) {
 		gIOFBVerboseBootPtr = patcher.solveSymbol<uint8_t *>(index, "__ZL16gIOFBVerboseBoot", address, size);
 		if (gIOFBVerboseBootPtr) {
@@ -361,11 +471,6 @@ void WEG::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t ad
 			{"__ZN21AppleMCCSControlCello5probeEP9IOServicePi", wrapFunctionReturnZero},
 		};
 		patcher.routeMultiple(index, request, address, size);
-		return;
-	}
-
-	if (kextAGDPolicy.loadIndex == index) {
-		processGraphicsPolicyMods(patcher, address, size);
 		return;
 	}
 

@@ -59,6 +59,13 @@ public:
 	 */
 	bool processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 
+	/**
+	 *  Apply minimal unpatched-Navi framebuffer patch (ATY,Rom# -> AMD,Rom#)
+	 */
+	bool processUnpatchedNaviKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+	static IOReturn wrapAmdPowerPlayHelperPowerUp(void *that);
+	mach_vm_address_t orgAmdPowerPlayHelperPowerUp {};
+
 private:
 	/**
 	 *  Private self instance for callbacks
@@ -294,6 +301,7 @@ private:
 	 *  Enforce 24-bit output
 	 */
 	bool force24BppMode {false};
+	bool navi10BklEnabled {false};
 
 	/**
 	 *  Take AGDP decisions on our own

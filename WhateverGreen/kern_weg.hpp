@@ -10,6 +10,7 @@
 
 #include <Headers/kern_iokit.hpp>
 #include <Headers/kern_devinfo.hpp>
+#include <sys/kernel_types.h>
 
 #include "kern_cdf.hpp"
 #include "kern_igfx.hpp"
@@ -205,6 +206,21 @@ private:
 	 *  Device identification spoofing for GFX0
 	 */
 	bool hasGfxSpoof {false};
+
+	/**
+	 *  Unpatched non-AVX2 Navi auto-disable state (macOS 13+)
+	 */
+	bool checkUnpatchedNavi {false};
+	bool naviPatchStateChecked {false};
+	bool skipUnpatchedNavi {false};
+	vnode_t *rootvnodePtr {nullptr};
+	IORegistryEntry *naviDevice {nullptr};
+
+	/**
+	 *  Check once after root mount whether this non-AVX2 Navi system is unpatched
+	 *  (sealed root SSV or unsealed root without Monterey Navi Metal driver)
+	 */
+	bool shouldSkipUnpatchedNavi();
 
 	/**
 	 *  Maximum GFX naming index (due to ACPI name restrictions)

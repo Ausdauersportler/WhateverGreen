@@ -100,7 +100,8 @@ void RAD::init(bool enableNavi10Bkl) {
 			lilu.onKextLoadForce(&kextRadeonLegacyFramebuffer);
 	}
 	
-	if (enableNavi10Bkl) {
+	navi10BklEnabled = enableNavi10Bkl;
+	if (enableNavi10Bkl || (getKernelVersion() >= KernelVersion::Ventura && !BaseDeviceInfo::get().cpuHasAvx2)) {
 		lilu.onKextLoadForce(&kextRadeonX6000Framebuffer);
 	}
 
@@ -1547,8 +1548,42 @@ static int64_t Wrap_my_dm_logger_write(int64_t a1, unsigned int a2, const char *
     return 0;
 }
 
+IOReturn RAD::wrapAmdPowerPlayHelperPowerUp(void *that) {
+	SYSLOG("rad", "skipping AMDRadeonX6000_AmdPowerPlayHelper::powerUp on unpatched non-AVX2 Navi (returning kIOReturnUnsupported; avoids PPLIB Accelerator panic while keeping framebuffer active)");
+	return kIOReturnUnsupported;
+}
+
+bool RAD::processUnpatchedNaviKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	if (kextRadeonX6000Framebuffer.loadIndex == index) {
+		const uint8_t find[]    = "ATY,Rom#";
+		const uint8_t replace[] = "AMD,Rom#";
+		KernelPatcher::LookupPatch patch {&kextRadeonX6000Framebuffer, find, replace, sizeof(find), 0};
+		patcher.applyLookupPatch(&patch);
+		if (patcher.getError() != KernelPatcher::Error::NoError) {
+			SYSLOG("rad", "failed to apply ATY,Rom# -> AMD,Rom# patch on unpatched Navi framebuffer");
+			patcher.clearError();
+		} else {
+			SYSLOG("rad", "applied ATY,Rom# -> AMD,Rom# patch on unpatched Navi framebuffer");
+		}
+
+		KernelPatcher::RouteRequest request(
+			"__ZN33AMDRadeonX6000_AmdPowerPlayHelper7powerUpEv",
+			wrapAmdPowerPlayHelperPowerUp,
+			orgAmdPowerPlayHelperPowerUp
+		);
+		if (patcher.routeMultiple(index, &request, 1, address, size)) {
+			SYSLOG("rad", "routed AMDRadeonX6000_AmdPowerPlayHelper::powerUp to kIOReturnUnsupported on unpatched non-AVX2 Navi");
+		} else {
+			SYSLOG("rad", "failed to route AMDRadeonX6000_AmdPowerPlayHelper::powerUp on unpatched non-AVX2 Navi");
+			patcher.clearError();
+		}
+		return true;
+	}
+	return false;
+}
+
 bool RAD::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
-    if (kextRadeonX6000Framebuffer.loadIndex == index) {
+    if (kextRadeonX6000Framebuffer.loadIndex == index && navi10BklEnabled) {
 #ifdef DEBUG
         SYSLOG("rad", "RAD::processKext: AMDRadeonX6000Framebuffer loaded (index %zu, image size 0x%zx, Darwin %u)",
                index, size, getKernelVersion());
